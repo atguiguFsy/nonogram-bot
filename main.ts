@@ -19,12 +19,15 @@ const FILLED = 1;
 const EMPTY = 2;
 
 // Work budget for the whole set, counted in line solves. Each puzzle gets an
-// equal share of what is left when it starts, so one hard puzzle cannot
-// starve the rest of the set.
+// equal share of what is left when it starts, capped so one hard puzzle
+// cannot eat the wall budget the whole set shares (the big puzzles do not
+// fall to this search even with several times the cap, so the cap is spent
+// where it can still win: the small and mid-size puzzles).
 const TOTAL_WORK_BUDGET = 2000000;
+const MAX_SHARE_PER_PUZZLE = 150000;
 let workUsed = 0;
 // Probing work allowed for one puzzle (a share of its own budget).
-const PROBE_WORK_CAP = 300000;
+const PROBE_WORK_CAP = 100000;
 
 type Puzzle = { width: number; height: number; rows: number[][]; cols: number[][] };
 
@@ -51,6 +54,7 @@ const prefBuf = new Uint8Array((MAXK + 1) * (MAXL + 1));
 const suffBuf = new Uint8Array((MAXK + 1) * (MAXL + 1));
 const fbBuf = new Int32Array(MAXL + 1);
 const ebBuf = new Int32Array(MAXL + 1);
+const fmBuf = new Int32Array(MAXL + 1);
 const rowBuf = new Int8Array(MAXL);
 const rowOut = new Int8Array(MAXL);
 const colBuf = new Int8Array(MAXL);
@@ -66,83 +70,99 @@ function solveLine(cells: Int8Array, clue: number[], out: Int8Array): boolean {
   const W = L + 1;
   const pref = prefBuf;
   const suff = suffBuf;
-  const filledBefore = fbBuf;
-  const emptyBefore = ebBuf;
+  const fb = fbBuf;
+  const eb = ebBuf;
   for (let i = 0; i < L; i++) {
-    filledBefore[i + 1] = filledBefore[i] + (cells[i] === FILLED ? 1 : 0);
-    emptyBefore[i + 1] = emptyBefore[i] + (cells[i] === EMPTY ? 1 : 0);
+    fb[i + 1] = fb[i]! + (cells[i] === FILLED ? 1 : 0);
+    eb[i + 1] = eb[i]! + (cells[i] === EMPTY ? 1 : 0);
   }
-  const noFilled = (a: number, b: number): boolean => filledBefore[b]! - filledBefore[a]! === 0;
-  const noEmpty = (a: number, b: number): boolean => emptyBefore[b]! - emptyBefore[a]! === 0;
+  // Boundary entries the loops below never write (blocks in an empty
+  // prefix/suffix) must be zeroed explicitly: the scratch buffers are
+  // reused across calls, so a stale 1 from a longer line would otherwise
+  // leak into this line's tables.
+  for (let j = 1; j <= k; j++) pref[j * W] = 0;
+  for (let j = 0; j < k; j++) suff[j * W + L] = 0;
 
   // pref[j * W + i]: blocks 0..j-1 fit inside cells [0, i).
-  for (let i = 0; i <= L; i++) pref[i] = noFilled(0, i) ? 1 : 0;
+  for (let i = 0; i <= L; i++) pref[i] = fb[i] === 0 ? 1 : 0;
   for (let j = 1; j <= k; j++) {
     const len = clue[j - 1]!;
+    const base = j * W;
+    const prev = (j - 1) * W;
     for (let i = 1; i <= L; i++) {
       let ok = 0;
-      if (pref[j * W + i - 1] === 1 && cells[i - 1] !== FILLED) ok = 1;
+      if (pref[base + i - 1] === 1 && cells[i - 1] !== FILLED) ok = 1;
       const s = i - len;
-      if (ok === 0 && s >= 0 && noEmpty(s, i)) {
+      if (ok === 0 && s >= 0 && eb[i]! - eb[s]! === 0) {
         if (j === 1) {
           if (pref[s] === 1) ok = 1;
-        } else if (s >= 1 && cells[s - 1] !== FILLED && pref[(j - 1) * W + s - 1] === 1) {
+        } else if (s >= 1 && cells[s - 1] !== FILLED && pref[prev + s - 1] === 1) {
           ok = 1;
         }
       }
-      pref[j * W + i] = ok;
+      pref[base + i] = ok;
     }
   }
   if (pref[k * W + L] !== 1) return false;
 
   // suff[j * W + i]: blocks j..k-1 fit inside cells [i, L).
-  for (let i = 0; i <= L; i++) suff[k * W + i] = noFilled(i, L) ? 1 : 0;
+  for (let i = 0; i <= L; i++) suff[k * W + i] = fb[L]! - fb[i]! === 0 ? 1 : 0;
   for (let j = k - 1; j >= 0; j--) {
     const len = clue[j]!;
+    const base = j * W;
+    const next = (j + 1) * W;
     for (let i = L - 1; i >= 0; i--) {
       let ok = 0;
-      if (cells[i] !== FILLED && suff[j * W + i + 1] === 1) ok = 1;
+      if (cells[i] !== FILLED && suff[base + i + 1] === 1) ok = 1;
       const e = i + len;
-      if (ok === 0 && e <= L && noEmpty(i, e)) {
+      if (ok === 0 && e <= L && eb[e]! - eb[i]! === 0) {
         if (j === k - 1) {
           if (suff[k * W + e] === 1) ok = 1;
-        } else if (e < L && cells[e] !== FILLED && suff[(j + 1) * W + e + 1] === 1) {
+        } else if (e < L && cells[e] !== FILLED && suff[next + e + 1] === 1) {
           ok = 1;
         }
       }
-      suff[j * W + i] = ok;
+      suff[base + i] = ok;
     }
   }
 
+  // Every placement start of every block that fits: a difference array over
+  // the line marks the cells some placement covers (can be filled).
+  const fillMark = fmBuf;
+  for (let i = 0; i <= L; i++) fillMark[i] = 0;
+  for (let j = 0; j < k; j++) {
+    const len = clue[j]!;
+    const prev = j * W;
+    const next = (j + 1) * W;
+    for (let s = 0; s + len <= L; s++) {
+      if (eb[s + len]! - eb[s]! !== 0) continue;
+      const left =
+        j === 0 ? pref[s] === 1 : s >= 1 && cells[s - 1] !== FILLED && pref[prev + s - 1] === 1;
+      if (!left) continue;
+      const e = s + len;
+      const right =
+        j === k - 1
+          ? suff[k * W + e] === 1
+          : e < L && cells[e] !== FILLED && suff[next + e + 1] === 1;
+      if (!right) continue;
+      fillMark[s]!++;
+      fillMark[e]!--;
+    }
+  }
+
+  let run = 0;
   for (let c = 0; c < L; c++) {
+    run += fillMark[c]!;
     if (cells[c] !== UNKNOWN) {
       out[c] = cells[c]!;
       continue;
     }
+    const canFill = run > 0;
     let canEmpty = false;
     for (let j = 0; j <= k; j++) {
       if (pref[j * W + c] === 1 && suff[j * W + c + 1] === 1) {
         canEmpty = true;
         break;
-      }
-    }
-    let canFill = false;
-    outer: for (let j = 0; j < k; j++) {
-      const len = clue[j]!;
-      for (let s = c - len + 1; s <= c; s++) {
-        if (s < 0 || s + len > L) continue;
-        if (!noEmpty(s, s + len)) continue;
-        const left =
-          j === 0 ? pref[s] === 1 : s >= 1 && cells[s - 1] !== FILLED && pref[j * W + s - 1] === 1;
-        if (!left) continue;
-        const e = s + len;
-        const right =
-          j === k - 1
-            ? suff[k * W + e] === 1
-            : e < L && cells[e] !== FILLED && suff[(j + 1) * W + e + 1] === 1;
-        if (!right) continue;
-        canFill = true;
-        break outer;
       }
     }
     if (!canEmpty && !canFill) return false;
@@ -350,7 +370,13 @@ function solvePuzzle(p: Puzzle, budget: number): Int8Array {
   const { width: W } = p;
   const start = new Int8Array(p.width * p.height);
   const probeBudget = Math.min(budget, workUsed + PROBE_WORK_CAP);
+  const wProbe0 = workUsed;
   const pr = probe(p, start, probeBudget);
+  if (DEBUG) {
+    let unk = 0;
+    for (const c of start) if (c === UNKNOWN) unk++;
+    console.error('  probe:', pr, 'work:', workUsed - wProbe0, 'unknowns:', unk);
+  }
   if (pr === 'solved') return start;
   if (pr === 'contradiction') return start;
   let overBudget = false;
@@ -391,16 +417,27 @@ function gridText(p: Puzzle, grid: Int8Array): string {
   return lines.join('\n') + '\n';
 }
 
+const DEBUG = process.env.MAKEFUN_DEBUG === '1';
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const ids = readdirSync(I).sort();
 for (let i = 0; i < ids.length; i++) {
   const id = ids[i]!;
   const puzzle = parsePuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8'));
-  // Equal share of the remaining budget for this puzzle and the ones after.
-  const share = Math.floor((TOTAL_WORK_BUDGET - workUsed) / (ids.length - i));
+  // Equal share of the remaining budget for this puzzle and the ones after,
+  // capped per puzzle.
+  const share = Math.min(
+    Math.floor((TOTAL_WORK_BUDGET - workUsed) / (ids.length - i)),
+    MAX_SHARE_PER_PUZZLE,
+  );
   const budget = workUsed + Math.max(share, 1);
+  const w0 = workUsed;
+  const t0 = Date.now();
   const grid = solvePuzzle(puzzle, budget);
+  if (DEBUG) {
+    const solved = verify(puzzle, grid);
+    console.error(id, 'solved:', solved, 'work:', workUsed - w0, 'ms:', Date.now() - t0);
+  }
   mkdirSync(join(O, id), { recursive: true });
   writeFileSync(join(O, id, 'solution.txt'), gridText(puzzle, grid));
 }
